@@ -1,0 +1,195 @@
+name: CI/CD Tienda Perritos ECS
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: {}
+
+env:
+  # Repos de ECR (no son secretos, solo nombres)
+  ECR_REPO_FRONTEND: tienda-frontend
+  ECR_REPO_BACKEND: tienda-backend
+  ECR_REPO_DB: tienda-db
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - name: Login a Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Definir tag de imagen
+        run: echo "IMAGE_TAG=${GITHUB_SHA::7}" >> $GITHUB_ENV
+
+      # ---------- FRONTEND ----------
+      - name: Build & push FRONTEND
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          cd frontend
+          docker build -t $ECR_REGISTRY/${ECR_REPO_FRONTEND}:${IMAGE_TAG} .
+          docker push $ECR_REGISTRY/${ECR_REPO_FRONTEND}:${IMAGE_TAG}
+
+      # ---------- BACKEND ----------
+      - name: Build & push BACKEND
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          cd backend
+          docker build -t $ECR_REGISTRY/${ECR_REPO_BACKEND}:${IMAGE_TAG} .
+          docker push $ECR_REGISTRY/${ECR_REPO_BACKEND}:${IMAGE_TAG}
+
+      # ---------- DB (opcional) ----------
+      - name: Build & push DB
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          cd db
+          docker build -t $ECR_REGISTRY/${ECR_REPO_DB}:${IMAGE_TAG} .
+          docker push $ECR_REGISTRY/${ECR_REPO_DB}:${IMAGE_TAG}
+
+      # ---------- Desplegar DB en ECS ----------
+      - name: Desplegar DB en ECS
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
+          ECS_SERVICE_DB: ${{ secrets.ECS_SERVICE_DB }}
+          ECS_TASK_DEFINITION_DB: ${{ secrets.ECS_TASK_DEFINITION_DB }}
+        run: |
+          # Obtener la task definition actual y actualizarla con la nueva imagen
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition $ECS_TASK_DEFINITION_DB \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo $TASK_DEF | python3 -c "
+          import json, sys
+          td = json.load(sys.stdin)
+          for c in td['containerDefinitions']:
+              if 'db' in c['name'].lower() or 'mysql' in c['name'].lower():
+                  c['image'] = '$ECR_REGISTRY/${ECR_REPO_DB}:${IMAGE_TAG}'
+          # Limpiar campos no permitidos al registrar
+          for key in ['taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy']:
+              td.pop(key, None)
+          print(json.dumps(td))
+          ")
+
+          NEW_TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster $ECS_CLUSTER \
+            --service $ECS_SERVICE_DB \
+            --task-definition $NEW_TASK_ARN \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster $ECS_CLUSTER \
+            --services $ECS_SERVICE_DB
+
+      # ---------- Desplegar BACKEND en ECS ----------
+      - name: Desplegar BACKEND en ECS
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
+          ECS_SERVICE_BACKEND: ${{ secrets.ECS_SERVICE_BACKEND }}
+          ECS_TASK_DEFINITION_BACKEND: ${{ secrets.ECS_TASK_DEFINITION_BACKEND }}
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition $ECS_TASK_DEFINITION_BACKEND \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo $TASK_DEF | python3 -c "
+          import json, sys
+          td = json.load(sys.stdin)
+          for c in td['containerDefinitions']:
+              if 'backend' in c['name'].lower():
+                  c['image'] = '$ECR_REGISTRY/${ECR_REPO_BACKEND}:${IMAGE_TAG}'
+          for key in ['taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy']:
+              td.pop(key, None)
+          print(json.dumps(td))
+          ")
+
+          NEW_TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster $ECS_CLUSTER \
+            --service $ECS_SERVICE_BACKEND \
+            --task-definition $NEW_TASK_ARN \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster $ECS_CLUSTER \
+            --services $ECS_SERVICE_BACKEND
+
+      # ---------- Desplegar FRONTEND en ECS ----------
+      - name: Desplegar FRONTEND en ECS
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
+          ECS_SERVICE_FRONTEND: ${{ secrets.ECS_SERVICE_FRONTEND }}
+          ECS_TASK_DEFINITION_FRONTEND: ${{ secrets.ECS_TASK_DEFINITION_FRONTEND }}
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition $ECS_TASK_DEFINITION_FRONTEND \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo $TASK_DEF | python3 -c "
+          import json, sys
+          td = json.load(sys.stdin)
+          for c in td['containerDefinitions']:
+              if 'frontend' in c['name'].lower() or 'nginx' in c['name'].lower():
+                  c['image'] = '$ECR_REGISTRY/${ECR_REPO_FRONTEND}:${IMAGE_TAG}'
+          for key in ['taskDefinitionArn','revision','status','requiresAttributes','compatibilities','registeredAt','registeredBy']:
+              td.pop(key, None)
+          print(json.dumps(td))
+          ")
+
+          NEW_TASK_ARN=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster $ECS_CLUSTER \
+            --service $ECS_SERVICE_FRONTEND \
+            --task-definition $NEW_TASK_ARN \
+            --force-new-deployment
+
+          aws ecs wait services-stable \
+            --cluster $ECS_CLUSTER \
+            --services $ECS_SERVICE_FRONTEND
+
+      # ---------- Ver estado final ----------
+      - name: Ver estado de servicios ECS
+        env:
+          ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
+          ECS_SERVICE_DB: ${{ secrets.ECS_SERVICE_DB }}
+          ECS_SERVICE_BACKEND: ${{ secrets.ECS_SERVICE_BACKEND }}
+          ECS_SERVICE_FRONTEND: ${{ secrets.ECS_SERVICE_FRONTEND }}
+        run: |
+          aws ecs describe-services \
+            --cluster $ECS_CLUSTER \
+            --services $ECS_SERVICE_DB $ECS_SERVICE_BACKEND $ECS_SERVICE_FRONTEND \
+            --query 'services[*].{Servicio:serviceName, Estado:status, Running:runningCount, Desired:desiredCount, Task:taskDefinition}' \
+            --output table
